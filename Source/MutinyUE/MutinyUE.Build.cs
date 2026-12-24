@@ -1,0 +1,22 @@
+using UnrealBuildTool;
+
+public class MutinyUE : ModuleRules
+{
+	public MutinyUE(ReadOnlyTargetRules Target) : base(Target)
+	{
+		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
+		PublicIncludePaths.Add(ModuleDirectory);
+
+		PublicDependencyModuleNames.AddRange(new string[]
+		{
+			"Core",
+			"CoreUObject",
+			"Engine",
+			"InputCore",
+			"Slate",
+			"SlateCore",
+			"ImageWrapper",
+			"ApplicationCore"
+		});
+	}
+}

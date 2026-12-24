@@ -1,0 +1,36 @@
+# Unreal Engine build artifacts
+Binaries/
+Build/
+DerivedDataCache/
+Intermediate/
+
+# Local runtime data (logs, replay logs, stats, screenshots)
+Saved/
+
+# IDE / tooling files
+.vs/
+.idea/
+.vscode/
+*.sln
+*.slnx
+*.suo
+*.user
+*.opensdf
+*.sdf
+*.VC.db
+*.VC.opendb
+*.pdb
+*.log
+
+# Engine-generated content folders
+Content/Developers/
+Content/Collections/
+
+# OS junk
+Thumbs.db
+.DS_Store
+
+# Python
+__pycache__/
+*.pyc
+.venv/
