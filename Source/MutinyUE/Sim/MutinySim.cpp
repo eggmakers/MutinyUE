@@ -852,6 +852,24 @@ int32 MutinySim::NewShot(int32 PirateId, EWeapon Weapon)
 	return S.Id;
 }
 
+FShotRecord* MutinySim::FindShot(int32 ShotId)
+{
+	// Shot ids are handed out sequentially from NextShotId and Shots is append-only,
+	// so the index is O(1); the id check guards against stale references.
+	if (ShotId < 0 || Shots.Num() == 0) return nullptr;
+	const int32 Idx = ShotId - Shots[0].Id;
+	if (Idx < 0 || Idx >= Shots.Num() || Shots[Idx].Id != ShotId) return nullptr;
+	return &Shots[Idx];
+}
+
+const FShotRecord* MutinySim::FindShot(int32 ShotId) const
+{
+	if (ShotId < 0 || Shots.Num() == 0) return nullptr;
+	const int32 Idx = ShotId - Shots[0].Id;
+	if (Idx < 0 || Idx >= Shots.Num() || Shots[Idx].Id != ShotId) return nullptr;
+	return &Shots[Idx];
+}
+
 void MutinySim::MarkShotHit(int32 ShotId, bool bEnemy)
 {
 	if (bPreviewMode || ShotId < 0) return;
@@ -2208,6 +2226,11 @@ void MutinySim::IntegrateProjectile(FProjectile& P, float Dt)
 			}
 			else
 			{
+				// 木箱挡下敌方一发（掩体奖励）：记到摆这个木箱的人头上。
+				if (!bPreviewMode && Prop.Kind == EPropKind::Crate && Prop.Team != P.Team)
+				{
+					if (FPirateStats* St = FindStats(Prop.OwnerPirate)) St->CrateBlocks++;
+				}
 				ImpactProjectile(P, P.Pos);
 				P.bDead = true;
 				return;
@@ -2286,6 +2309,7 @@ void MutinySim::ImpactProjectile(FProjectile& Proj, const FVector2D& At)
 					Target->LastDamagerId = Proj.OwnerId;
 					Target->LastDamagerTeam = Proj.Team;
 					Target->LastDamageTime = ElapsedTime;
+					Target->LastDamagerWeapon = EWeapon::Voodoo;
 					if (FPirateStats* TS = FindStats(Target->Id))
 					{
 						TS->VoodooHits++;
@@ -2720,6 +2744,7 @@ void MutinySim::RecordDamage(FPirate& Victim, float Applied, const FDamageSource
 		Victim.LastDamagerId = Source->PirateId;
 		Victim.LastDamagerTeam = Source->Team;
 		Victim.LastDamageTime = ElapsedTime;
+		Victim.LastDamagerWeapon = Source->Weapon;
 	}
 	if (V)
 	{
@@ -2757,7 +2782,7 @@ void MutinySim::RecordDamage(FPirate& Victim, float Applied, const FDamageSource
 	}
 	if (Source->ShotId >= 0)
 	{
-		const FShotRecord* Shot = Shots.FindByPredicate([Source](const FShotRecord& R) { return R.Id == Source->ShotId; });
+		FShotRecord* Shot = FindShot(Source->ShotId);
 		if (Shot)
 		{
 			const float Dist = FVector2D::Distance(Shot->Origin, Victim.Pos);
@@ -2766,6 +2791,18 @@ void MutinySim::RecordDamage(FPirate& Victim, float Applied, const FDamageSource
 				Records.FarthestHit = Dist;
 				Records.FarthestHitPirate = Source->PirateId;
 				Records.FarthestHitWeapon = Source->Weapon;
+			}
+			// 一发武器打中第 2 个及以后的敌人 → AOE 多杀（reward v6 的大额奖励来源）。
+			const uint32 Bit = (Victim.Id >= 0 && Victim.Id < 32) ? (1u << Victim.Id) : 0u;
+			if (Bit == 0u || (Shot->EnemyVictimMask & Bit) == 0u)
+			{
+				Shot->EnemyVictimMask |= Bit;
+				Shot->EnemyVictims++;
+				if (Shot->EnemyVictims >= 2)
+				{
+					A->AoeExtra++;
+					if (Shot->EnemyVictims == 2) A->AoeShots++;
+				}
 			}
 		}
 	}
@@ -2798,6 +2835,7 @@ void MutinySim::RecordKill(FPirate& Victim, bool bDrowned, const FDamageSource* 
 		// Drowned / fell out of the world shortly after being hit or flung: credit the indirect kill.
 		KillerId = Victim.LastDamagerId;
 		bKillerFriendly = Victim.LastDamagerTeam == Victim.Team;
+		KillerWeapon = Victim.LastDamagerWeapon;
 		bIndirect = true;
 	}
 	if (KillerId >= 0)
@@ -2811,7 +2849,11 @@ void MutinySim::RecordKill(FPirate& Victim, bool bDrowned, const FDamageSource* 
 			}
 			else
 			{
-				if (bIndirect) KS->IndirectKills++;
+				if (bIndirect)
+				{
+					KS->IndirectKills++;
+					KS->DrownKillsByWeapon[static_cast<int32>(KillerWeapon)]++;
+				}
 				else KS->Kills++;
 			}
 			if (!bKillerFriendly && Records.FirstBloodPirate < 0)
@@ -2823,7 +2865,7 @@ void MutinySim::RecordKill(FPirate& Victim, bool bDrowned, const FDamageSource* 
 		}
 		if (bHasKillSource && KillSource->ShotId >= 0)
 		{
-			FShotRecord* Shot = Shots.FindByPredicate([KillSource](const FShotRecord& R) { return R.Id == KillSource->ShotId; });
+			FShotRecord* Shot = FindShot(KillSource->ShotId);
 			if (Shot)
 			{
 				Shot->Kills++;
@@ -2866,9 +2908,62 @@ void MutinySim::AddSelfThrowDistance(FPirate& P)
 	}
 }
 
+int32 MutinySim::FindShieldingCrateOwner(const FVector2D& From, const FVector2D& To) const
+{
+	const FVector2D ToTarget = To - From;
+	const float Len = static_cast<float>(ToTarget.Size());
+	if (Len < 1.f) return -1;
+	const FVector2D Dir = ToTarget / Len;
+	for (int32 i = 0; i < Props.Num(); ++i)
+	{
+		const FProp& Pr = Props[i];
+		if (Pr.bDead || Pr.Kind != EPropKind::Crate) continue;
+		const FVector2D Rel = Pr.Pos - From;
+		const float Along = static_cast<float>(Rel.Dot(Dir));
+		if (Along <= 14.f || Along >= Len - 6.f) continue; // 必须挡在爆炸点与目标之间
+		const FVector2D Perp = Rel - Dir * Along;
+		if (static_cast<float>(Perp.Size()) <= Pr.Radius + 34.f) return Pr.OwnerPirate;
+	}
+	return -1;
+}
+
+bool MutinySim::IsShieldedByCrate(const FVector2D& From, const FVector2D& To) const
+{
+	return FindShieldingCrateOwner(From, To) >= 0;
+}
+
+float MutinySim::RoofGap(const FVector2D& Pos) const
+{
+	const int32 Cx = FMath::Clamp(FMath::FloorToInt(static_cast<float>(Pos.X) / FMath::Max(1, Terrain.Cell)), 0, FMath::Max(0, Terrain.W - 1));
+	const int32 Cy0 = FMath::FloorToInt(static_cast<float>(Pos.Y) / FMath::Max(1, Terrain.Cell));
+	for (int32 Cy = Cy0; Cy >= 0; --Cy)
+	{
+		if (Terrain.At(Cx, Cy) != 0)
+		{
+			return FMath::Clamp(static_cast<float>(Pos.Y) - static_cast<float>(Cy * Terrain.Cell), 0.f, 600.f);
+		}
+	}
+	return 600.f;
+}
+
 void MutinySim::ExplodeAt(const FVector2D& Center, float Radius, float MaxDamage, float Knockback, ETeam OwnerTeam, int32 OwnerId, EWeapon SourceWeapon, int32 ShotId)
 {
 	if (bPreviewMode) return;
+
+	// reward v6.2：记下爆炸前「敌方海盗头顶掩体厚度」，爆炸后再算一次，差值就是这次把对方掩体炸薄了多少
+	//（10v10 残局里对手躲在洞里打不到，只有把洞顶炸开才有机会）。
+	float RoofBefore[20];
+	int32 RoofPirate[20];
+	int32 NumRoof = 0;
+	for (int32 i = 0; i < Pirates.Num() && NumRoof < 20; ++i)
+	{
+		const FPirate& P = Pirates[i];
+		if (!P.bAlive || P.Team == OwnerTeam) continue;
+		if (FVector2D::Distance(P.Pos, Center) > Radius + 260.f) continue;
+		RoofBefore[NumRoof] = RoofGap(P.Pos);
+		RoofPirate[NumRoof] = i;
+		++NumRoof;
+	}
 
 	int32 TerrainRemoved = 0;
 	bool bTerrainChanged = Terrain.CarveCircle(Center, Radius * 0.82f, &TerrainRemoved);
@@ -2886,6 +2981,21 @@ void MutinySim::ExplodeAt(const FVector2D& Center, float Radius, float MaxDamage
 	if (TerrainRemoved > 0 && OwnerId >= 0)
 	{
 		if (FPirateStats* St = FindStats(OwnerId)) St->TerrainDestroyed += TerrainRemoved;
+	}
+	if (bTerrainChanged && NumRoof > 0 && OwnerId >= 0)
+	{
+		float Dug = 0.f;
+		for (int32 k = 0; k < NumRoof; ++k)
+		{
+			const FPirate& P = Pirates[RoofPirate[k]];
+			if (!P.bAlive) continue;
+			const float After = RoofGap(P.Pos);
+			if (After < RoofBefore[k]) Dug += (RoofBefore[k] - After);
+		}
+		if (Dug > 0.f)
+		{
+			if (FPirateStats* St = FindStats(OwnerId)) St->RoofDug += Dug / 100.f;
+		}
 	}
 	FExplosionFx Fx;
 	Fx.Pos = Center;
@@ -2907,6 +3017,18 @@ void MutinySim::ExplodeAt(const FVector2D& Center, float Radius, float MaxDamage
 		{
 			float F = 1.f - FMath::Clamp(D / (Radius + 1.f), 0.f, 1.f);
 			float Dmg = MaxDamage * (0.35f + 0.65f * F);
+			// P4：中间隔着一个木箱 → 爆炸伤害减半（木箱自己也会被炸掉血/炸毁）
+			const int32 ShieldOwner = FindShieldingCrateOwner(Center, P.Pos);
+			if (ShieldOwner >= 0)
+			{
+				Dmg *= 0.5f;
+				// 挡下这一发的木箱属于同队 → 记到主人头上（作为「掩体真的有用」的统计）
+				const FPirate* CrateOwner = FindPirate(ShieldOwner);
+				if (CrateOwner && CrateOwner->Team == P.Team)
+				{
+					if (FPirateStats* St = FindStats(ShieldOwner)) St->CrateShielded++;
+				}
+			}
 			FVector2D Dir = P.Pos - Center;
 			if (Dir.SizeSquared() < 1.f) Dir = FVector2D(0.f, -1.f);
 			Dir = SafeNormal(Dir, FVector2D(0.f, -1.f));

@@ -4,6 +4,8 @@
 #include "GameFramework/GameModeBase.h"
 #include "InputCoreTypes.h"
 #include "Sim/MutinySim.h"
+#include "Sim/MutinyCandidates.h"
+#include "Sim/MutinyRlPolicy.h"
 #include "MutinyGameMode.generated.h"
 
 class UTexture2D;
@@ -202,6 +204,16 @@ struct FUIButton
 	FKey ShortcutKey;
 };
 
+// One RL policy file (red / blue) plus its load bookkeeping.
+struct FMutinyRlPolicySlot
+{
+	FMutinyRlPolicyNet Net;
+	bool bLoadTried = false;
+	// 权重变体：RL/policy_<side>_<N>v<N>.bin（例如 policy_red_10v10.bin）存在时优先用它，
+	// 否则退回 RL/policy_<side>.bin。按本局人数选择，换人数后重新加载。
+	int32 VariantTeamSize = -1;
+};
+
 UCLASS()
 class MUTINYUE_API AMutinyGameMode : public AGameModeBase
 {
@@ -239,6 +251,51 @@ public:
 	int32 SetupTeamSize = 3;
 	EMapId CurrentMap = EMapId::Docks;
 	int32 CurrentTeamSize = 3;
+
+	// ---- RL AI opponent (trained candidate-scoring policy) ----
+	// Solo 模式下启用后 AI 由 RL 策略控制：可执蓝（默认）/ 执红 / 观战（红蓝双方都由 RL 自动对打）。
+	bool bUseRlAI = false;
+	// RL AI 执哪一方（红方用 policy_red.bin、蓝方用 policy_blue.bin，分别训练）
+	ETeam RlAiTeam = ETeam::Blue;
+	ETeam RlHumanTeam() const { return RlAiTeam == ETeam::Red ? ETeam::Blue : ETeam::Red; }
+	// 观战：双方都由 RL 驱动，玩家不操作（红方先摆阵先行动）。
+	bool bRlSpectate = false;
+	// 自测开关（环境变量 MUTINY_RL_AUTOPLAY=1）：自动开一局观战，打完打印结果并退出。
+	bool bRlAutoPlay = false;
+	float RlAutoPlayQuitTimer = 0.f;
+	// 采样温度：0 = 确定性 argmax（标准强度），>0 = softmax 采样（越大越随机）。
+	float RlTemperature = 0.f;
+	// 观战速度档（P5，G 键切换）：0 = 正常（10v10 0.08s/步），1 = 快，2 = 极速
+	int32 RlSpeedIndex = 0;
+	void ActionToggleRlSpeed();
+	// 观战系列赛比分（一直自动重开下一局）。
+	int32 RlSeriesRed = 0;
+	int32 RlSeriesBlue = 0;
+	float RlSeriesNextTimer = -1.f;
+	bool IsRlSolo() const { return bUseRlAI && Mode == EGameModeType::Solo; }
+	bool IsRlSpectate() const { return bRlSpectate && Mode == EGameModeType::Solo; }
+	void UpdateRlPlacement();
+	void UpdateRlAI(float Dt);
+	bool EnsureRlPolicy(ETeam Side);
+	FMutinyRlPolicyNet& RlNetFor(ETeam Side) { return RlNets[Side == ETeam::Red ? 0 : 1].Net; }
+	const FMutinyRlPolicyNet& RlNetFor(ETeam Side) const { return RlNets[Side == ETeam::Red ? 0 : 1].Net; }
+	void RlGenerateCandidates(TArray<FRlCandidate>& Out) const;
+	bool RlApplyCandidate(const FRlCandidate& C);
+	bool RlApplyWeapon(const FRlCandidate& C);
+	int32 RlHeuristicPick(const TArray<FRlCandidate>& Cands) const;
+	void RlEndTurn();
+
+	// RL decision state (mirrors FRlFlow so the in-game AI plays the trained policy).
+	FMutinyRlPolicySlot RlNets[2]; // [0] = 红方权重, [1] = 蓝方权重
+	ERlDecision RlDecision = ERlDecision::SelectActor;
+	int32 RlActorId = -1;
+	bool bRlActionDone = false;
+	float RlStepTimer = 0.f;
+	FString RlPickInfo; // 本步 top1 / 次选 logit，写进复盘日志便于解释 RL 的选择
+	bool bRlBananaPending = false;
+	int32 RlBananaActor = -1;
+	float RlBananaDelay = 0.f;
+	float RlBananaElapsed = 0.f;
 
 	// PvP match state.
 	int32 PvPRoundIndex = 0;
@@ -373,6 +430,8 @@ public:
 	void ActionOpenHowTo();
 	void ActionSetupSelectMap(EMapId Map);
 	void ActionSetupAdjustSize(int32 Delta);
+	void ActionSetupToggleAI();
+	void ActionSetupToggleTemp();
 	void ActionSetupStart();
 	void ActionRoundEndNext();
 	void ActionRoundEndRematch();

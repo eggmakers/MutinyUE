@@ -1,6 +1,7 @@
 #include "Game/MutinyGameMode.h"
 #include "Game/MutinyPlayerController.h"
 #include "Game/SMutinyViewport.h"
+#include "Sim/MutinyRlObs.h"
 #include "Engine/Engine.h"
 #include "Engine/GameViewportClient.h"
 #include "Engine/Texture2D.h"
@@ -53,6 +54,40 @@ void AMutinyGameMode::BeginPlay()
 			PC->SetInputMode(InputMode);
 		}
 	}
+
+	if (!FPlatformMisc::GetEnvironmentVariable(TEXT("MUTINY_RL_AUTOPLAY")).IsEmpty())
+	{
+		// 回归验证：直接开一局「观战：RL 红 vs RL 蓝」，打完打印结果并退出。
+		bRlAutoPlay = true;
+		bUseRlAI = true;
+		bRlSpectate = true;
+		Mode = EGameModeType::Solo;
+		UE_LOG(LogTemp, Display, TEXT("RL_AUTOPLAY start: spectate RL(red) vs RL(blue)"));
+		StartRound(EMapId::Docks, 3);
+	}
+	else if (!FPlatformMisc::GetEnvironmentVariable(TEXT("MUTINY_RL_SPECTATE")).IsEmpty())
+	{
+		// 直接进观战模式（RL 红 vs RL 蓝），默认 Flagship 10v10（演示统一用 10v10）。
+		// 可用 MUTINY_RL_MAP=0/1/2、MUTINY_RL_TEAM=<人数> 覆盖。
+		bUseRlAI = true;
+		bRlSpectate = true;
+		Mode = EGameModeType::Solo;
+		EMapId SpecMap = EMapId::Flagship;
+		int32 SpecTeam = 10;
+		const FString MapEnv = FPlatformMisc::GetEnvironmentVariable(TEXT("MUTINY_RL_MAP"));
+		if (!MapEnv.IsEmpty())
+		{
+			const int32 M = FCString::Atoi(*MapEnv);
+			if (M >= 0 && M < static_cast<int32>(EMapId::Count)) SpecMap = static_cast<EMapId>(M);
+		}
+		const FString TeamEnv = FPlatformMisc::GetEnvironmentVariable(TEXT("MUTINY_RL_TEAM"));
+		if (!TeamEnv.IsEmpty())
+		{
+			const int32 T = FCString::Atoi(*TeamEnv);
+			if (T >= 1 && T <= 10) SpecTeam = T;
+		}
+		StartRound(SpecMap, SpecTeam);
+	}
 }
 
 void AMutinyGameMode::EndPlay(const EEndPlayReason::Type EndPlayReason)
@@ -79,6 +114,31 @@ void AMutinyGameMode::Tick(float DeltaSeconds)
 	else if (Screen == EAppScreen::Battle)
 	{
 		UpdateBattle(Dt);
+	}
+	if (RlSeriesNextTimer >= 0.f)
+	{
+		if (Screen == EAppScreen::RoundEnd && IsRlSpectate())
+		{
+			RlSeriesNextTimer -= Dt;
+			if (RlSeriesNextTimer <= 0.f)
+			{
+				RlSeriesNextTimer = -1.f;
+				ActionRoundEndNext(); // StartRound(当前图, 当前人数)，系列比分继续累加
+			}
+		}
+		else
+		{
+			RlSeriesNextTimer = -1.f;
+		}
+	}
+	if (bRlAutoPlay && (Screen == EAppScreen::RoundEnd || Screen == EAppScreen::MatchEnd))
+	{
+		RlAutoPlayQuitTimer += Dt;
+		if (RlAutoPlayQuitTimer >= 0.75f)
+		{
+			UE_LOG(LogTemp, Display, TEXT("RL_AUTOPLAY result: winner=%d turns=%d seconds=%.1f"), RoundWinnerTeam, Sim.TurnNumber, Sim.ElapsedTime);
+			FPlatformMisc::RequestExit(false);
+		}
 	}
 	UpdateCamera(Dt);
 
@@ -253,7 +313,7 @@ FString AMutinyGameMode::TeamName(ETeam Team)
 
 FString AMutinyGameMode::SlotDisplayName(const FTurnSlot& Slot) const
 {
-	if (Slot.bAI) return TEXT("蓝方 AI");
+	if (Slot.bAI) return IsRlSolo() ? FString::Printf(TEXT("%s RL AI"), *TeamName(Slot.Team)) : FString(TEXT("蓝方 AI"));
 	if (Mode == EGameModeType::PVP)
 	{
 		return FString::Printf(TEXT("%s · 玩家%d"), *TeamName(Slot.Team), Slot.PlayerIndex + 1);
@@ -262,7 +322,7 @@ FString AMutinyGameMode::SlotDisplayName(const FTurnSlot& Slot) const
 	{
 		return FString::Printf(TEXT("玩家%d · 红方"), Slot.PlayerIndex + 1);
 	}
-	return TEXT("玩家 · 红方");
+	return FString::Printf(TEXT("玩家 · %s"), *TeamName(Slot.Team));
 }
 
 void AMutinyGameMode::ShowBanner(const FString& Text, float Duration)
@@ -274,7 +334,9 @@ void AMutinyGameMode::ShowBanner(const FString& Text, float Duration)
 FString AMutinyGameMode::PirateDisplayName(const FPirate& P) const
 {
 	const FString TeamPrefix = P.Team == ETeam::Red ? TEXT("红方") : TEXT("蓝方");
-	if (P.bCaptain) return FString::Printf(TEXT("%s AI · 队长"), *TeamPrefix);
+	const bool bRlSide = IsRlSpectate() || (IsRlSolo() && P.Team == RlAiTeam);
+	const FString AiTag = bRlSide ? TEXT("RL AI") : TEXT("AI");
+	if (P.bCaptain) return FString::Printf(TEXT("%s %s · 队长"), *TeamPrefix, *AiTag);
 	int32 CrewNumber = 1;
 	for (const FPirate& Q : Sim.Pirates)
 	{
@@ -282,7 +344,7 @@ FString AMutinyGameMode::PirateDisplayName(const FPirate& P) const
 		if (Q.Id == P.Id) break;
 		++CrewNumber;
 	}
-	return FString::Printf(TEXT("%s AI · 船员#%d"), *TeamPrefix, CrewNumber);
+	return FString::Printf(TEXT("%s %s · 船员#%d"), *TeamPrefix, *AiTag, CrewNumber);
 }
 
 int32 AMutinyGameMode::CountTerrainSolid() const
@@ -362,6 +424,19 @@ void AMutinyGameMode::InitMatchLog()
 	MatchLogMeta.Add(FString::Printf(TEXT("模式: %s"), ModeName));
 	MatchLogMeta.Add(FString::Printf(TEXT("地图: %s"), *MapName));
 	MatchLogMeta.Add(FString::Printf(TEXT("每队人数: %d"), CurrentTeamSize));
+	{
+		// 对手类型写进日志元信息，方便 human_stats.py 统计「人类 vs RL」战绩。
+		FString AiDesc = TEXT("规则");
+		if (Mode == EGameModeType::Solo)
+		{
+			if (IsRlSpectate()) AiDesc = TEXT("观战 RL红 vs RL蓝");
+			else if (IsRlSolo()) AiDesc = RlAiTeam == ETeam::Red ? TEXT("RL执红") : TEXT("RL执蓝");
+			if (IsRlSolo()) AiDesc += FString::Printf(TEXT(" 采样温度=%.1f"), RlTemperature);
+		}
+		else if (Mode == EGameModeType::Coop) AiDesc = TEXT("规则");
+		else AiDesc = TEXT("无AI");
+		MatchLogMeta.Add(FString::Printf(TEXT("AI: %s"), *AiDesc));
+	}
 	if (Mode == EGameModeType::PVP)
 	{
 		MatchLogMeta.Add(FString::Printf(TEXT("对局: 第 %d/3 局  红 %d : %d 蓝"), PvPRoundIndex + 1, PvPWinRed, PvPWinBlue));
@@ -572,7 +647,12 @@ FString AMutinyGameMode::PirateRoleLabel(const FPirate& P) const
 FString AMutinyGameMode::PirateOwnerLabel(ETeam Team) const
 {
 	if (Mode == EGameModeType::PVP) return Team == ETeam::Red ? TEXT("玩家1") : TEXT("玩家2");
-	if (Mode == EGameModeType::Solo) return Team == ETeam::Red ? TEXT("玩家") : TEXT("AI");
+	if (Mode == EGameModeType::Solo)
+	{
+		if (IsRlSpectate()) return TEXT("RL AI");
+		if (IsRlSolo()) return Team == RlAiTeam ? TEXT("RL AI") : TEXT("玩家");
+		return Team == ETeam::Red ? TEXT("玩家") : TEXT("AI");
+	}
 	return Team == ETeam::Blue ? TEXT("AI") : TEXT("玩家");
 }
 
@@ -1416,8 +1496,39 @@ void AMutinyGameMode::ActionSetupAdjustSize(int32 Delta)
 	SetupTeamSize = FMath::Clamp(SetupTeamSize + Delta, 1, MaxSize);
 }
 
+void AMutinyGameMode::ActionSetupToggleTemp()
+{
+	if (Mode != EGameModeType::Solo) return;
+	// 0 (argmax / 标准) -> 0.5 (中等随机) -> 1.0 (高随机) -> 0
+	RlTemperature = RlTemperature < 0.25f ? 0.5f : (RlTemperature < 0.75f ? 1.0f : 0.f);
+}
+
+void AMutinyGameMode::ActionToggleRlSpeed()
+{
+	RlSpeedIndex = (RlSpeedIndex + 1) % 3;
+	UE_LOG(LogTemp, Display, TEXT("RL spectate speed: %d (0=normal 1=fast 2=turbo)"), RlSpeedIndex);
+}
+
+void AMutinyGameMode::ActionSetupToggleAI()
+{
+	if (Mode != EGameModeType::Solo) return;
+	// 规则 AI（蓝）→ RL 执蓝（你执红）→ RL 执红（你执蓝）→ 观战（RL 红 vs RL 蓝）→ 规则 AI …
+	if (!bUseRlAI) { bUseRlAI = true; bRlSpectate = false; RlAiTeam = ETeam::Blue; }
+	else if (bRlSpectate) { bUseRlAI = false; bRlSpectate = false; RlAiTeam = ETeam::Blue; }
+	else if (RlAiTeam == ETeam::Blue) { RlAiTeam = ETeam::Red; }
+	else { bRlSpectate = true; }
+	if (bUseRlAI)
+	{
+		if (bRlSpectate) { EnsureRlPolicy(ETeam::Red); EnsureRlPolicy(ETeam::Blue); }
+		else EnsureRlPolicy(RlAiTeam);
+	}
+}
+
 void AMutinyGameMode::ActionSetupStart()
 {
+	RlSeriesRed = 0;
+	RlSeriesBlue = 0;
+	RlSeriesNextTimer = -1.f;
 	if (Mode == EGameModeType::PVP)
 	{
 		StartPvPMatch();
@@ -1522,6 +1633,12 @@ void AMutinyGameMode::StartRound(EMapId Map, int32 TeamSize)
 	AITurnActorId = -1;
 	AITeamActorSlot[0] = 0;
 	AITeamActorSlot[1] = 0;
+	RlDecision = ERlDecision::SelectActor;
+	RlActorId = -1;
+	bRlActionDone = false;
+	RlStepTimer = 0.f;
+	bRlBananaPending = false;
+	RlBananaActor = -1;
 
 	SelectedPirateId = -1;
 	SelectedWeapon = -1;
@@ -1550,8 +1667,22 @@ void AMutinyGameMode::BuildPlacementSlots()
 	TArray<FTurnSlot> Pattern;
 	if (Mode == EGameModeType::Solo)
 	{
-		Pattern.Add({ ETeam::Red, 0, false });
-		Pattern.Add({ ETeam::Blue, -1, true });
+		// 红方先摆阵、先行动（与训练一致）；AI 可以执红也可以执蓝，观战模式下双方都是 AI。
+		if (IsRlSpectate())
+		{
+			Pattern.Add({ ETeam::Red, -1, true });
+			Pattern.Add({ ETeam::Blue, -1, true });
+		}
+		else if (IsRlSolo() && RlAiTeam == ETeam::Red)
+		{
+			Pattern.Add({ ETeam::Red, -1, true });
+			Pattern.Add({ ETeam::Blue, 0, false });
+		}
+		else
+		{
+			Pattern.Add({ ETeam::Red, 0, false });
+			Pattern.Add({ ETeam::Blue, -1, true });
+		}
 	}
 	else if (Mode == EGameModeType::Coop)
 	{
@@ -1668,6 +1799,11 @@ void AMutinyGameMode::UpdatePlacement(float Dt)
 		if (AITimer <= 0.f)
 		{
 			AITimer = 0.22f;
+			if (IsRlSolo())
+			{
+				UpdateRlPlacement();
+				return;
+			}
 			bool bCap = Sim.CanPlaceType(CurrentPlacer.Team, true);
 			FVector2D Pos;
 			auto LogAIPlacement = [this](bool bCapPlaced, const FVector2D& At)
@@ -1726,8 +1862,21 @@ void AMutinyGameMode::BuildBattleSlots()
 	BattleSlots.Reset();
 	if (Mode == EGameModeType::Solo)
 	{
-		BattleSlots.Add({ ETeam::Red, 0, false });
-		BattleSlots.Add({ ETeam::Blue, -1, true });
+		if (IsRlSpectate())
+		{
+			BattleSlots.Add({ ETeam::Red, -1, true });
+			BattleSlots.Add({ ETeam::Blue, -1, true });
+		}
+		else if (IsRlSolo() && RlAiTeam == ETeam::Red)
+		{
+			BattleSlots.Add({ ETeam::Red, -1, true });
+			BattleSlots.Add({ ETeam::Blue, 0, false });
+		}
+		else
+		{
+			BattleSlots.Add({ ETeam::Red, 0, false });
+			BattleSlots.Add({ ETeam::Blue, -1, true });
+		}
 	}
 	else if (Mode == EGameModeType::Coop)
 	{
@@ -1764,6 +1913,12 @@ void AMutinyGameMode::StartBattleTurn()
 	bCameraManual = false;
 	AITurnActorId = -1;
 	AITimer = CurrentTurn.bAI ? 0.35f : 0.f;
+	RlDecision = ERlDecision::SelectActor;
+	RlActorId = -1;
+	bRlActionDone = false;
+	RlStepTimer = 0.35f;
+	bRlBananaPending = false;
+	RlBananaActor = -1;
 	ShowBanner(SlotDisplayName(CurrentTurn) + TEXT(" 回合"), 1.8f);
 }
 
@@ -1788,6 +1943,12 @@ void AMutinyGameMode::ResolveRoundEnd()
 	bRoundEndPending = false;
 	// Close any action still pending in the log, then record the round result.
 	CommitLogAction();
+	if (IsRlSpectate())
+	{
+		if (RoundWinnerTeam == 0) RlSeriesRed++;
+		else if (RoundWinnerTeam == 1) RlSeriesBlue++;
+		RlSeriesNextTimer = 3.0f; // 观战：结算展示 3 秒后自动开下一局
+	}
 	const FString WinnerText = RoundWinnerTeam == 0 ? TEXT("红方胜利") : (RoundWinnerTeam == 1 ? TEXT("蓝方胜利") : TEXT("平局"));
 	AppendLogRow(TEXT("—"), TEXT("系统"), TEXT("回合结束"), FString::Printf(TEXT("%s · 共 %d 回合 · 用时 %d 秒"), MapInfo(CurrentMap).Name, Sim.TurnNumber, FMath::CeilToInt(Sim.ElapsedTime)),
 		0, 0, 0, 0, 0, WinnerText);
@@ -1881,7 +2042,7 @@ void AMutinyGameMode::UpdateBattle(float Dt)
 		else if (CurrentTurn.bAI)
 		{
 			// AI parabolic move finished; pause briefly, then the same actor picks a weapon.
-			const FPirate* Actor = Sim.FindPirate(AITurnActorId);
+			const FPirate* Actor = Sim.FindPirate(IsRlSolo() ? RlActorId : AITurnActorId);
 			if (!Actor || !Actor->bAlive)
 			{
 				Sim.ClearActionState();
@@ -1889,6 +2050,11 @@ void AMutinyGameMode::UpdateBattle(float Dt)
 				return;
 			}
 			AITimer = 0.15f;
+			if (IsRlSolo())
+			{
+				RlDecision = ERlDecision::Weapon;
+				RlStepTimer = 0.15f;
+			}
 		}
 		else
 		{
@@ -1926,13 +2092,20 @@ void AMutinyGameMode::UpdateBattle(float Dt)
 
 	if (CurrentTurn.bAI)
 	{
-		bool bBusy = Sim.IsBattleBusy() || Sim.HasActiveSeagull() || Sim.HasActiveBanana();
-		if (!bBusy)
+		if (IsRlSolo())
 		{
-			AITimer -= Dt;
-			if (AITimer <= 0.f)
+			UpdateRlAI(Dt);
+		}
+		else
+		{
+			bool bBusy = Sim.IsBattleBusy() || Sim.HasActiveSeagull() || Sim.HasActiveBanana();
+			if (!bBusy)
 			{
-				ExecuteAITurn();
+				AITimer -= Dt;
+				if (AITimer <= 0.f)
+				{
+					ExecuteAITurn();
+				}
 			}
 		}
 	}
@@ -2631,6 +2804,7 @@ float AMutinyGameMode::ScorePreview(const FPreviewResult& P, EWeapon Weapon, int
 		float F = 1.f - FMath::Clamp(D / (Radius + 1.f), 0.f, 1.f);
 		// Projectile explosion damage estimate (matches ExplodeAt roughly).
 		float Dmg = DamageBase * (0.35f + 0.65f * F);
+		if (Sim.IsShieldedByCrate(P.ImpactPos, Pir.Pos)) Dmg *= 0.5f;
 		if (Pir.Team != Actor->Team)
 		{
 			bAnyHit = true;
@@ -3079,5 +3253,497 @@ void AMutinyGameMode::ExecuteAITurn()
 		bAIActionPending = false;
 		Sim.ClearActionState();
 		FinishBattleTurn();
+	}
+}
+
+// ---------------------------------------------------------------------------
+// RL AI opponent (trained candidate-scoring policy, see Tools/rl/RL_PLAN.md)
+//
+// 与训练环境（Tools/rl/sim_shim/mutiny_bridge.cpp + FRlFlow）保持同一套决策语义：
+//   战斗回合：选海盗 → 抛飞(或不抛) → 武器(可含 金币/木箱/火药桶/船炮 的多步子决策) → 结束回合
+// 观察向量由 MutinyRlObs::Build 生成，与训练逐位一致；候选动作由 MutinyCandidates 生成。
+// ---------------------------------------------------------------------------
+
+bool AMutinyGameMode::EnsureRlPolicy(ETeam Side)
+{
+	FMutinyRlPolicySlot& Slot = RlNets[Side == ETeam::Red ? 0 : 1];
+	const int32 Variant = Sim.TeamSize;
+	if (Slot.Net.bLoaded && Slot.VariantTeamSize == Variant) return true;
+	if (Slot.bLoadTried && Slot.VariantTeamSize == Variant) return false;
+	Slot.bLoadTried = true;
+	Slot.VariantTeamSize = Variant;
+	Slot.Net = FMutinyRlPolicyNet();
+
+	const FString Key = Side == ETeam::Red ? TEXT("red") : TEXT("blue");
+	TArray<FString> Tries;
+	if (Side == RlAiTeam)
+	{
+		const FString EnvPath = FPlatformMisc::GetEnvironmentVariable(TEXT("MUTINY_RL_POLICY"));
+		if (!EnvPath.IsEmpty()) Tries.Add(EnvPath);
+	}
+	// 专用权重：Content/RL/policy_<side>_<N>v<N>.bin（目前只有 10v10 单独训练，见 RL_PLAN §18）
+	Tries.Add(FPaths::ProjectContentDir() / FString::Printf(TEXT("RL/policy_%s_%dv%d.bin"), *Key, Variant, Variant));
+	Tries.Add(FPaths::ProjectContentDir() / FString::Printf(TEXT("RL/policy_%s.bin"), *Key));
+	if (Side == ETeam::Red)
+	{
+		Tries.Add(FPaths::ProjectContentDir() / TEXT("RL/policy.bin"));
+		Tries.Add(FPaths::ProjectContentDir() / TEXT("RL/policy_v4.bin"));
+	}
+	for (const FString& P : Tries)
+	{
+		if (IFileManager::Get().FileExists(*P) && Slot.Net.Load(P)) return true;
+	}
+	UE_LOG(LogTemp, Warning, TEXT("RL policy not found for %s side (looked in Content/RL/policy_%s.bin); falling back to the rule-based AI"), *Key, *Key);
+	return false;
+}
+
+void AMutinyGameMode::RlGenerateCandidates(TArray<FRlCandidate>& Out) const
+{
+	Out.Reset();
+	switch (RlDecision)
+	{
+	case ERlDecision::Placement: MutinyCandidates::GeneratePlacement(Sim, CurrentPlacer.Team, 0u, Out); break;
+	case ERlDecision::SelectActor: MutinyCandidates::GenerateActors(Sim, CurrentTurn.Team, Out); break;
+	case ERlDecision::SelfThrow: MutinyCandidates::GenerateSelfThrow(Sim, RlActorId, 0u, Out); break;
+	case ERlDecision::Weapon: MutinyCandidates::GenerateWeapons(Sim, RlActorId, 0u, Out); break;
+	case ERlDecision::Piece: MutinyCandidates::GeneratePiece(Sim, RlActorId, 0u, Out); break;
+	case ERlDecision::PlaceProp: MutinyCandidates::GeneratePlaceProp(Sim, RlActorId, 0u, Out); break;
+	case ERlDecision::CannonPos: MutinyCandidates::GenerateCannonPos(Sim, RlActorId, 0u, Out); break;
+	case ERlDecision::CannonAim: MutinyCandidates::GenerateCannonAim(Sim, 0u, Out); break;
+	default: break;
+	}
+}
+
+int32 AMutinyGameMode::RlHeuristicPick(const TArray<FRlCandidate>& Cands) const
+{
+	// 与 mutiny_bridge.cpp 的 mu_heuristic_pick / FRlFlow::HeuristicPick 一致。
+	int32 BestIdx = -1;
+	int32 EndIdx = -1;
+	float Best = -1e30f;
+	for (int32 i = 0; i < Cands.Num(); ++i)
+	{
+		const FRlCandidate& C = Cands[i];
+		if (C.bEndAction || C.bNoOp)
+		{
+			if (EndIdx < 0 && C.bEndAction) EndIdx = i;
+			continue;
+		}
+		const float S = MutinyCandidates::ScoreCandidate(Sim, C);
+		if (S > Best)
+		{
+			Best = S;
+			BestIdx = i;
+		}
+	}
+	if (BestIdx >= 0 && Best > 0.f) return BestIdx;
+	if (EndIdx >= 0) return EndIdx;
+	return BestIdx >= 0 ? BestIdx : 0;
+}
+
+void AMutinyGameMode::RlEndTurn()
+{
+	if (Screen != EAppScreen::Battle || bRoundEndPending) return;
+	Sim.ClearActionState();
+	bRlBananaPending = false;
+	RlDecision = ERlDecision::SelectActor;
+	RlActorId = -1;
+	FinishBattleTurn();
+}
+
+void AMutinyGameMode::UpdateRlPlacement()
+{
+	if (!EnsureRlPolicy(CurrentPlacer.Team))
+	{
+		// 权重缺失时退回规则 AI 的摆阵。
+		bool bCap = Sim.CanPlaceType(CurrentPlacer.Team, true);
+		FVector2D Pos;
+		if (Sim.ChooseAIPlacement(CurrentPlacer.Team, bCap, Pos) && Sim.PlacePirate(CurrentPlacer.Team, bCap, Pos))
+		{
+			LogDirectAction(CurrentPlacer.Team, SlotDisplayName(CurrentPlacer) + TEXT(" · ") + (bCap ? TEXT("队长") : TEXT("船员")),
+				FString::Printf(TEXT("摆阵：%s"), bCap ? TEXT("队长") : TEXT("船员")),
+				FString::Printf(TEXT("(%.0f, %.0f)"), Pos.X, Pos.Y), TEXT("已放置"));
+			AdvancePlacement();
+		}
+		else
+		{
+			BeginCombat();
+		}
+		return;
+	}
+
+	const bool bCap = Sim.CanPlaceType(CurrentPlacer.Team, true);
+	TArray<FRlCandidate> Cands;
+	MutinyCandidates::GeneratePlacement(Sim, CurrentPlacer.Team, 0u, Cands);
+
+	int32 Idx = -1;
+	if (Cands.Num() > 0)
+	{
+		TArray<float> Obs;
+		Obs.SetNumUninitialized(MutinyRlObs::ObsDim);
+		MutinyRlObs::Build(Sim, CurrentPlacer.Team == ETeam::Blue ? 1 : 0, -1, CurrentTeamSize, CurrentPlacer.Team, Obs.GetData());
+		Idx = RlNetFor(CurrentPlacer.Team).Select(Obs.GetData(), Cands);
+	}
+
+	FVector2D Pos = FVector2D::ZeroVector;
+	bool bPlaced = Idx >= 0 && Sim.PlacePirate(CurrentPlacer.Team, bCap, Cands[Idx].Pos);
+	if (bPlaced)
+	{
+		Pos = Cands[Idx].Pos;
+	}
+	else if (Sim.ChooseAIPlacement(CurrentPlacer.Team, bCap, Pos) && Sim.PlacePirate(CurrentPlacer.Team, bCap, Pos))
+	{
+		bPlaced = true;
+	}
+	else
+	{
+		TArray<FVector2D> Spots;
+		Sim.GetStandablePoints(CurrentPlacer.Team, Spots);
+		for (const FVector2D& S : Spots)
+		{
+			if (Sim.PlacePirate(CurrentPlacer.Team, bCap, S)) { Pos = S; bPlaced = true; break; }
+		}
+		if (!bPlaced)
+		{
+			for (const FVector2D& S : Spots)
+			{
+				if (Sim.PlacePirate(CurrentPlacer.Team, !bCap, S)) { Pos = S; bPlaced = true; break; }
+			}
+		}
+	}
+
+	if (bPlaced)
+	{
+		LogDirectAction(CurrentPlacer.Team, SlotDisplayName(CurrentPlacer) + TEXT(" · ") + (bCap ? TEXT("队长") : TEXT("船员")),
+			FString::Printf(TEXT("摆阵：%s"), bCap ? TEXT("队长") : TEXT("船员")),
+			FString::Printf(TEXT("(%.0f, %.0f)"), Pos.X, Pos.Y), TEXT("已放置"));
+		AdvancePlacement();
+	}
+	else
+	{
+		BeginCombat();
+	}
+}
+
+bool AMutinyGameMode::RlApplyCandidate(const FRlCandidate& C)
+{
+	const ETeam Team = CurrentTurn.Team;
+	switch (RlDecision)
+	{
+	case ERlDecision::SelectActor:
+	{
+		RlActorId = C.ActorId;
+		const FPirate* P = Sim.FindPirate(RlActorId);
+		if (!P || !P->bAlive || P->Team != Team)
+		{
+			RlEndTurn();
+			return true;
+		}
+		RlDecision = (!P->bUsedThrowSelf && P->bGrounded) ? ERlDecision::SelfThrow : ERlDecision::Weapon;
+		return true;
+	}
+	case ERlDecision::SelfThrow:
+	{
+		if (C.bNoOp)
+		{
+			RlDecision = ERlDecision::Weapon;
+			return true;
+		}
+		const FPirate* Actor = Sim.FindPirate(RlActorId);
+		if (!Actor || !Actor->bAlive) { RlEndTurn(); return true; }
+		const FVector2D StartPos = Actor->Pos;
+		const FString ActorDisplay = PirateDisplayName(*Actor);
+		if (!Sim.ThrowSelf(RlActorId, C.Vel)) return false;
+		bRlActionDone = true;
+		CaptureAIActionSnapshot(Team, -1);
+		AISnapTargetPos = StartPos;
+		BeginLogAction(Team, ActorDisplay, TEXT("抛飞移动"), FString::Printf(TEXT("速度(%.0f,%.0f)"), C.Vel.X, C.Vel.Y));
+		AddLogParam(RlPickInfo);
+		AIActionReport = FAIActionReport();
+		AIActionReport.bValid = true;
+		AIActionReport.bReposition = true;
+		AIActionReport.Team = Team;
+		AIActionReport.ActorId = RlActorId;
+		AIActionReport.ActorLabel = ActorDisplay;
+		AIActionReport.WeaponName = TEXT("抛飞移动");
+		AIActionReport.Effect = TEXT("正在沿抛物线抛飞……");
+		AIActorId = RlActorId;
+		bAIActionPending = true;
+		ShowBanner(ActorDisplay + TEXT(" 沿抛物线抛飞移动"), 1.8f);
+		return true;
+	}
+	case ERlDecision::Weapon:
+		return RlApplyWeapon(C);
+	case ERlDecision::Piece:
+	{
+		if (C.bEndAction)
+		{
+			if (!Sim.IsPiecesMode()) return false;
+			Sim.FinishPieces();
+			bRlActionDone = true;
+			return true;
+		}
+		if (!Sim.ThrowPiece(C.Vel)) return false;
+		bRlActionDone = true;
+		AddLogParam(FString::Printf(TEXT("#%d v=(%.0f,%.0f)"), 8 - Sim.GetPiecesLeft(), C.Vel.X, C.Vel.Y));
+		return true;
+	}
+	case ERlDecision::PlaceProp:
+	{
+		if (C.bEndAction)
+		{
+			if (!Sim.IsPlacing()) return false;
+			Sim.FinishPlacement();
+			bRlActionDone = true;
+			return true;
+		}
+		if (!Sim.PlacePropAt(C.Pos)) return false;
+		bRlActionDone = true;
+		AddLogParam(FString::Printf(TEXT("(%d,%d)"), static_cast<int32>(FMath::RoundToInt(C.Pos.X)), static_cast<int32>(FMath::RoundToInt(C.Pos.Y))));
+		return true;
+	}
+	case ERlDecision::CannonPos:
+	{
+		const FPirate* Actor = Sim.FindPirate(RlActorId);
+		if (!Actor || !Actor->bAlive) { RlEndTurn(); return true; }
+		CaptureAIActionSnapshot(Team, -1);
+		if (!Sim.PlaceCannon(RlActorId, C.Pos)) return false;
+		bRlActionDone = true;
+		RlDecision = ERlDecision::CannonAim;
+		AIActionReport = FAIActionReport();
+		AIActionReport.bValid = true;
+		AIActionReport.Team = Team;
+		AIActionReport.Weapon = EWeapon::Cannon;
+		AIActionReport.ActorId = RlActorId;
+		AIActionReport.ActorLabel = PirateDisplayName(*Actor);
+		AIActionReport.WeaponName = FString(WeaponInfo(EWeapon::Cannon).Name);
+		AIActionReport.Effect = TEXT("架设船炮…");
+		AIActorId = RlActorId;
+		bAIActionPending = true;
+		return true;
+	}
+	case ERlDecision::CannonAim:
+	{
+		if (!Sim.FireCannon(C.Vel)) return false;
+		bRlActionDone = true;
+		const FPirate* Actor = Sim.FindPirate(RlActorId);
+		const FString ActorName = Actor ? PirateDisplayName(*Actor) : SlotDisplayName(CurrentTurn);
+		BeginLogAction(Team, ActorName, FString(WeaponInfo(EWeapon::Cannon).Name), FString::Printf(TEXT("瞄准(%.0f,%.0f)"), C.Vel.X, C.Vel.Y));
+		BeginAIActionReport(RlActorId, EWeapon::Cannon, false);
+		UpdateAIActionEffect(false);
+		return true;
+	}
+	default:
+		return false;
+	}
+}
+
+bool AMutinyGameMode::RlApplyWeapon(const FRlCandidate& C)
+{
+	const ETeam Team = CurrentTurn.Team;
+	const FPirate* Actor = Sim.FindPirate(RlActorId);
+	if (!Actor || !Actor->bAlive || Actor->Team != Team)
+	{
+		RlEndTurn();
+		return true;
+	}
+	const FString ActorDisplay = PirateDisplayName(*Actor);
+
+	if (C.bEndAction)
+	{
+		RlEndTurn();
+		return true;
+	}
+
+	if (C.bModeSwitch)
+	{
+		// 进入「多步」武器模式：金币 / 木箱 / 火药桶 / 船炮
+		switch (C.Weapon)
+		{
+		case EWeapon::Pieces:
+			if (!Sim.StartPiecesWeapon(RlActorId)) return false;
+			RlDecision = ERlDecision::Piece;
+			break;
+		case EWeapon::Crate:
+		case EWeapon::Barrel:
+			if (!Sim.StartPlacementWeapon(RlActorId, C.Weapon)) return false;
+			RlDecision = ERlDecision::PlaceProp;
+			break;
+		case EWeapon::Cannon:
+			RlDecision = ERlDecision::CannonPos;
+			return true;
+		default:
+			return false;
+		}
+		bRlActionDone = true;
+		CaptureAIActionSnapshot(Team, -1);
+		BeginLogAction(Team, ActorDisplay, FString(WeaponInfo(C.Weapon).Name), TEXT(""));
+		BeginAIActionReport(RlActorId, C.Weapon, C.Weapon != EWeapon::Pieces);
+		UpdateAIActionEffect(false);
+		return true;
+	}
+
+	const EWeapon Used = C.Weapon;
+	const int32 TargetId = (Used == EWeapon::Voodoo) ? C.TargetId : -1;
+	CaptureAIActionSnapshot(Team, TargetId);
+
+	bool bOk = false;
+	FString ActionParam;
+	switch (Used)
+	{
+	case EWeapon::TidalWave:
+		bOk = Sim.UseTidalWave(RlActorId);
+		if (bOk) ActionParam = TEXT("横扫全场");
+		break;
+	case EWeapon::Seagull:
+	{
+		TArray<FVector2D> Path;
+		Path.Add(Actor->Pos + FVector2D(0.f, -26.f));
+		Path.Add(C.Pos);
+		bOk = Sim.LaunchSeagull(RlActorId, Path, true);
+		if (bOk) ActionParam = FString::Printf(TEXT("航线(%.0f,%.0f)->(%.0f,%.0f)"), Path[0].X, Path[0].Y, Path[1].X, Path[1].Y);
+		break;
+	}
+	case EWeapon::Anchor:
+		bOk = Sim.UseProjectileWeapon(RlActorId, EWeapon::Anchor, FVector2D::ZeroVector, C.Pos);
+		if (bOk) ActionParam = FString::Printf(TEXT("落点(%.0f,%.0f)"), C.Pos.X, C.Pos.Y);
+		break;
+	case EWeapon::Voodoo:
+		bOk = Sim.UseProjectileWeapon(RlActorId, EWeapon::Voodoo, C.Vel, C.Pos, C.TargetId);
+		if (bOk) ActionParam = FString::Printf(TEXT("速度(%.0f,%.0f) 巫毒目标 %d"), C.Vel.X, C.Vel.Y, C.TargetId);
+		break;
+	case EWeapon::Parachute:
+		bOk = Sim.UseProjectileWeapon(RlActorId, EWeapon::Parachute, C.Vel, C.Pos);
+		if (bOk)
+		{
+			AIWindTargetX = C.Param;
+			ActionParam = FString::Printf(TEXT("速度(%.0f,%.0f) 风向目标X=%.0f"), C.Vel.X, C.Vel.Y, C.Param);
+		}
+		break;
+	case EWeapon::Banana:
+		bOk = Sim.UseProjectileWeapon(RlActorId, EWeapon::Banana, C.Vel, C.Pos);
+		if (bOk)
+		{
+			ActionParam = FString::Printf(TEXT("速度(%.0f,%.0f)"), C.Vel.X, C.Vel.Y);
+			if (C.Param > 0.01f)
+			{
+				bRlBananaPending = true;
+				RlBananaActor = RlActorId;
+				RlBananaDelay = C.Param;
+				RlBananaElapsed = 0.f;
+				ActionParam += FString::Printf(TEXT(" 引爆%.2fs"), C.Param);
+			}
+		}
+		break;
+	default:
+		bOk = Sim.UseProjectileWeapon(RlActorId, Used, C.Vel, C.Pos);
+		if (bOk) ActionParam = FString::Printf(TEXT("速度(%.0f,%.0f) 目标(%.0f,%.0f)"), C.Vel.X, C.Vel.Y, C.Pos.X, C.Pos.Y);
+		break;
+	}
+	if (!bOk) return false;
+
+	bRlActionDone = true;
+	BeginLogAction(Team, ActorDisplay, FString(WeaponInfo(Used).Name), ActionParam);
+	AddLogParam(RlPickInfo);
+	BeginAIActionReport(RlActorId, Used, false);
+	UpdateAIActionEffect(false);
+	return true;
+}
+
+void AMutinyGameMode::UpdateRlAI(float Dt)
+{
+	if (Screen != EAppScreen::Battle || bRoundEndPending) return;
+	if (!CurrentTurn.bAI) return;
+
+	if (!EnsureRlPolicy(CurrentTurn.Team))
+	{
+		// 权重缺失：退回规则 AI，保证能玩。
+		const bool bBusy = Sim.IsBattleBusy() || Sim.HasActiveSeagull() || Sim.HasActiveBanana();
+		if (!bBusy)
+		{
+			AITimer -= Dt;
+			if (AITimer <= 0.f)
+			{
+				AITimer = 0.35f;
+				ExecuteAITurn();
+			}
+		}
+		return;
+	}
+
+	// 香蕉定时引爆（候选里的 Param）
+	if (bRlBananaPending)
+	{
+		RlBananaElapsed += Dt;
+		if (RlBananaElapsed >= RlBananaDelay)
+		{
+			if (Sim.IsResolving() && Sim.ResolvingActorId == RlBananaActor) Sim.DetonateBanana();
+			bRlBananaPending = false;
+		}
+	}
+
+	// 注意：这里不能用 IsBattleBusy()——它包含 bPlacing / bCannonAiming，
+	// 而那正是 RL 自己刚进入的「多步子决策」状态（木箱/火药桶/船炮），
+	// 用它会把 AI 自己锁死。真正需要等待的只有物理结算。
+	if (Sim.IsResolving() || Sim.HasActiveSeagull() || Sim.HasActiveBanana()) return;
+
+	RlStepTimer -= Dt;
+	if (RlStepTimer > 0.f) return;
+	// 10v10 一局决策步非常多（数百回合 × 每回合 3~4 步）：加快节奏，否则看一局要十几分钟。
+	{
+		const float Base = (Sim.TeamSize >= 8) ? 0.08f : 0.22f;
+		static const float SpeedMul[3] = { 1.f, 0.35f, 0.08f }; // 正常 / 快 / 极速（G 键切换）
+		RlStepTimer = Base * SpeedMul[FMath::Clamp(RlSpeedIndex, 0, 2)];
+	}
+
+	const ETeam Team = CurrentTurn.Team;
+	TArray<float> Obs;
+	Obs.SetNumUninitialized(MutinyRlObs::ObsDim);
+
+	int32 Guard = 0;
+	while (Guard++ < 24 && Screen == EAppScreen::Battle && !bRoundEndPending && CurrentTurn.bAI)
+	{
+		TArray<FRlCandidate> Cands;
+		RlGenerateCandidates(Cands);
+		if (Cands.Num() == 0)
+		{
+			RlEndTurn();
+			break;
+		}
+
+		MutinyRlObs::Build(Sim, Team == ETeam::Blue ? 1 : 0, RlActorId, CurrentTeamSize, Team, Obs.GetData());
+		TArray<float> Scores;
+		int32 Idx = RlNetFor(Team).Select(Obs.GetData(), Cands, &Scores, RlTemperature);
+		if (Idx < 0) Idx = RlHeuristicPick(Cands);
+		RlPickInfo.Reset();
+		if (Scores.Num() == Cands.Num() && Idx >= 0 && Idx < Scores.Num())
+		{
+			const float Best = Scores[Idx];
+			float Second = -1e30f;
+			for (int32 k = 0; k < Scores.Num(); ++k)
+			{
+				if (k != Idx && Scores[k] > Second) Second = Scores[k];
+			}
+			RlPickInfo = Scores.Num() > 1 ? FString::Printf(TEXT("RL %.2f / 次选 %.2f"), Best, Second) : FString::Printf(TEXT("RL %.2f"), Best);
+		}
+
+		bRlActionDone = false;
+		bool bOk = Idx >= 0 && RlApplyCandidate(Cands[Idx]);
+		if (!bOk)
+		{
+			// 策略选中的候选无法执行时退回启发式选择（与 eval.py 一致）。
+			const int32 Alt = RlHeuristicPick(Cands);
+			bRlActionDone = false;
+			bOk = Alt >= 0 && Alt != Idx && RlApplyCandidate(Cands[Alt]);
+			if (!bOk)
+			{
+				RlEndTurn();
+				break;
+			}
+		}
+
+		// 结算中 / 回合已结束 / 已发生一次可见动作 → 等下一帧继续
+		if (Screen != EAppScreen::Battle || bRoundEndPending || !CurrentTurn.bAI) break;
+		if (Sim.IsResolving() || Sim.HasActiveSeagull() || Sim.HasActiveBanana()) break;
+		if (bRlActionDone) break;
 	}
 }

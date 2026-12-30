@@ -1,6 +1,10 @@
 #include "CoreMinimal.h"
 #include "Misc/AutomationTest.h"
+#include "Misc/Paths.h"
 #include "Sim/MutinySim.h"
+#include "Sim/MutinyRlFlow.h"
+#include "Sim/MutinyRlObs.h"
+#include "Sim/MutinyRlPolicy.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -1058,6 +1062,137 @@ bool FMutinySimPostGameStatsTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("blue is dead"), !K.FindPirate(B)->bAlive);
 		TestEqual(TEXT("damage dealt equals damage taken"), RS->DamageEnemy, BS->TakenEnemy);
 	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMutinyRlFlowDeterministicTest, "Mutiny.Sim.RlFlowDeterministic", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::EngineFilter)
+
+bool FMutinyRlFlowDeterministicTest::RunTest(const FString& Parameters)
+{
+	auto RunAuto = [](FRlFlow& OutFlow) -> bool
+	{
+		OutFlow.InitMatch(EMapId::Docks, 3, 424242);
+		TArray<FRlCandidate> Cands;
+		for (int32 i = 0; i < 400 && !OutFlow.IsDone(); ++i)
+		{
+			const int32 N = OutFlow.GenerateCandidates(Cands);
+			if (N <= 0) break;
+			const int32 Idx = (i * 7 + 3) % N;
+			if (!OutFlow.ApplyCandidate(Cands[Idx])) break;
+		}
+		return OutFlow.IsDone();
+	};
+
+	// 无头环境（Tools/rl 构建的 mutiny_rl.dll）与 UE 模块编译的是同一份 FRlFlow / MutinyCandidates 源码；
+	// 这里验证 UE 侧同一 seed + 同一动作序列两次运行得到逐位一致的状态哈希（可复现）。
+	FRlFlow A;
+	FRlFlow B;
+	TestTrue(TEXT("auto rollout completed"), RunAuto(A));
+	TestTrue(TEXT("auto rollout completed (repeat)"), RunAuto(B));
+	TestTrue(TEXT("rollout finished"), A.IsDone());
+	TestTrue(TEXT("winner decided"), A.WinnerTeam == 0 || A.WinnerTeam == 1 || A.WinnerTeam == 3);
+	TestTrue(TEXT("turns capped by RL turn limit"), A.Sim.TurnNumber <= A.TurnLimit);
+	TestTrue(TEXT("turns progressed"), A.Sim.TurnNumber > 5);
+	TestEqual(TEXT("repeat rollout hash matches"), A.StateHash(), B.StateHash());
+	TestEqual(TEXT("winner stable"), A.WinnerTeam, B.WinnerTeam);
+	TestEqual(TEXT("turns stable"), A.Sim.TurnNumber, B.Sim.TurnNumber);
+	return true;
+}
+namespace
+{
+	// 与 Tools/rl/verify_parity.py 完全同构的决策循环（学习者一方=策略 argmax，对手=基线启发式），
+	// 打印固定格式的轨迹供两个实现逐行比对；返回赢下的种子数。
+	int32 RunRlPolicyParityTrace(FMutinyRlPolicyNet& Net, ETeam Learner, const TCHAR* Tag)
+	{
+		const int32 Seeds[8] = { 7, 11, 23, 101, 202, 303, 404, 505 };
+		const int32 TraceSteps = 40;
+		const int32 WinTeam = Learner == ETeam::Red ? 0 : 1;
+		int32 Wins = 0;
+		TArray<float> Obs;
+		Obs.SetNumUninitialized(MutinyRlObs::ObsDim);
+
+		for (int32 si = 0; si < 8; ++si)
+		{
+			const int32 Seed = Seeds[si];
+			FRlFlow Flow;
+			Flow.InitMatch(EMapId::Docks, 3, Seed);
+			TArray<FRlCandidate> Cands;
+			int32 Step = 0;
+			while (!Flow.IsDone() && Step < 3000)
+			{
+				const int32 N = Flow.GenerateCandidates(Cands);
+				if (N <= 0) break;
+				const int32 Dec = static_cast<int32>(Flow.Decision);
+				const int32 TeamIdx = static_cast<int32>(Flow.DecisionTeam);
+
+				int32 Idx = -1;
+				if (Flow.DecisionTeam == Learner)
+				{
+					MutinyRlObs::Build(Flow.Sim, Learner == ETeam::Blue ? 1 : 0, Flow.ActorId, Flow.TeamSize, Flow.DecisionTeam, Obs.GetData());
+					Idx = Net.Select(Obs.GetData(), Cands);
+					if (Idx < 0 || !Flow.ApplyCandidate(Cands[Idx]))
+					{
+						Idx = Flow.HeuristicPick();
+						Flow.ApplyCandidate(Cands[Idx]);
+					}
+				}
+				else
+				{
+					Idx = Flow.HeuristicPick();
+					Flow.ApplyCandidate(Cands[Idx]);
+				}
+
+				if (Step < TraceSteps)
+				{
+					const FRlCandidate& K = Cands[Idx];
+					UE_LOG(LogTemp, Display,
+						TEXT("%s seed=%d step=%d dec=%d team=%d ncand=%d idx=%d weapon=%d actor=%d target=%d end=%d noop=%d mode=%d vx=%d vy=%d px=%d py=%d param=%d"),
+						Tag, Seed, Step, Dec, TeamIdx, N, Idx,
+						static_cast<int32>(K.Weapon), K.ActorId, K.TargetId, K.bEndAction ? 1 : 0, K.bNoOp ? 1 : 0, K.bModeSwitch ? 1 : 0,
+						static_cast<int32>(K.Vel.X), static_cast<int32>(K.Vel.Y),
+						static_cast<int32>(K.Pos.X), static_cast<int32>(K.Pos.Y),
+						static_cast<int32>(K.Param * 1000.f));
+				}
+				++Step;
+			}
+
+			UE_LOG(LogTemp, Display, TEXT("%s_RESULT seed=%d done=%d winner=%d turns=%d steps=%d"),
+				Tag, Seed, Flow.IsDone() ? 1 : 0, Flow.WinnerTeam, Flow.Sim.TurnNumber, Step);
+			if (Flow.IsDone() && Flow.WinnerTeam == WinTeam) ++Wins;
+		}
+		return Wins;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMutinyRlPolicyParityTest, "Mutiny.Sim.RlPolicyParity", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::EngineFilter)
+
+// 校验「导出权重 + UE 侧 C++ 前向」与训练时 PyTorch 策略一致（红方权重）：
+//   1) Content/RL/policy_red.bin 能被 MutinyRlPolicy 加载；
+//   2) 用与 eval.py 相同的决策循环（红=策略 argmax，蓝=启发式基线）打完整对局；
+//   3) 打印固定格式的决策轨迹（Tools/rl/verify_parity.py 用 DLL + PyTorch 打印同样格式做逐行比对）；
+//   4) 8 个种子里策略应赢下绝大多数对局（200 局评估口径 99.0%）。
+bool FMutinyRlPolicyParityTest::RunTest(const FString& Parameters)
+{
+	FMutinyRlPolicyNet Net;
+	TestTrue(TEXT("policy weights load (red)"), Net.Load(FPaths::ProjectContentDir() / TEXT("RL/policy_red.bin")));
+	if (!Net.bLoaded) return false;
+
+	const int32 Wins = RunRlPolicyParityTrace(Net, ETeam::Red, TEXT("PARITY"));
+	TestTrue(TEXT("rl policy wins most seeds (red)"), Wins >= 6);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMutinyRlPolicyParityBlueTest, "Mutiny.Sim.RlPolicyParityBlue", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::EngineFilter)
+
+// 同上，但策略执蓝方（runs/ppo_v5_blue，200 局评估口径 99.5%），对手是启发式红方。
+bool FMutinyRlPolicyParityBlueTest::RunTest(const FString& Parameters)
+{
+	FMutinyRlPolicyNet Net;
+	TestTrue(TEXT("policy weights load (blue)"), Net.Load(FPaths::ProjectContentDir() / TEXT("RL/policy_blue.bin")));
+	if (!Net.bLoaded) return false;
+
+	const int32 Wins = RunRlPolicyParityTrace(Net, ETeam::Blue, TEXT("PARITYB"));
+	TestTrue(TEXT("rl policy wins most seeds (blue)"), Wins >= 6);
 	return true;
 }
 

@@ -329,6 +329,18 @@ TArray<FUIButton> SMutinyViewport::BuildButtons(const FVector2D& Size) const
 		float CX = Size.X * 0.5f;
 		Add(CX - 340.f, RowY, 48.f, 48.f, TEXT("-"), FName("Setup_SizeMinus"), true, false, false, TEXT("-"), EKeys::Hyphen);
 		Add(CX + 292.f, RowY, 48.f, 48.f, TEXT("+"), FName("Setup_SizePlus"), true, false, false, TEXT("="), EKeys::Equals);
+		if (GM->Mode == EGameModeType::Solo)
+		{
+			FString AiLabel = TEXT("AI 对手：规则 AI（AI 执蓝 / 你执红）");
+			if (GM->bRlSpectate) AiLabel = TEXT("观战：RL 红方 vs RL 蓝方（AI 自动对打）");
+			else if (GM->bUseRlAI)
+			{
+				AiLabel = GM->RlAiTeam == ETeam::Blue
+					? FString(TEXT("AI 对手：RL 策略执蓝（你执红）"))
+					: FString(TEXT("AI 对手：RL 策略执红（你执蓝）"));
+			}
+			Add(CX - 170.f, RowY - 62.f, 340.f, 44.f, AiLabel, FName("Setup_ToggleAI"), true, false, false, TEXT("R"), EKeys::R);
+		}
 		Add(CX - 150.f, RowY + 84.f, 300.f, 62.f, TEXT("开始对局"), FName("Setup_Start"), true, true, false, TEXT("Enter"), EKeys::Enter);
 		break;
 	}
@@ -431,6 +443,7 @@ void SMutinyViewport::DispatchAction(FName Action)
 	if (Action == FName("Map_Flagship")) { GM->ActionSetupSelectMap(EMapId::Flagship); return; }
 	if (Action == FName("Setup_SizeMinus")) { GM->ActionSetupAdjustSize(-1); return; }
 	if (Action == FName("Setup_SizePlus")) { GM->ActionSetupAdjustSize(1); return; }
+	if (Action == FName("Setup_ToggleAI")) { GM->ActionSetupToggleAI(); return; }
 	if (Action == FName("Setup_Start")) { GM->ActionSetupStart(); return; }
 	if (Action == FName("Place_Captain")) { GM->SetPlacementCaptain(true); return; }
 	if (Action == FName("Place_Crew")) { GM->SetPlacementCaptain(false); return; }
@@ -611,6 +624,17 @@ FReply SMutinyViewport::OnKeyDown(const FGeometry& MyGeometry, const FKeyEvent& 
 	{
 		if (Key == EKeys::Left) { GM->ActionStepReviewPage(-1); return FReply::Handled(); }
 		if (Key == EKeys::Right || Key == EKeys::Tab) { GM->ActionStepReviewPage(1); return FReply::Handled(); }
+	}
+	if (GM->Screen == EAppScreen::Setup && Key == EKeys::T)
+	{
+		GM->ActionSetupToggleTemp();
+		return FReply::Handled();
+	}
+	// 观战加速档：正常 → 快 → 极速 → 正常（10v10 一局决策步非常多，慢速看一局要十几分钟）
+	if (Key == EKeys::G && GM->IsRlSpectate() && GM->Screen == EAppScreen::Battle)
+	{
+		GM->ActionToggleRlSpeed();
+		return FReply::Handled();
 	}
 	// Button shortcuts for the current screen.
 	TArray<FUIButton> Buttons = BuildButtons(FVector2D(MyGeometry.GetLocalSize()));
@@ -1192,14 +1216,15 @@ void SMutinyViewport::DrawBattleHUD(FSlateWindowElementList& Out, int32& Layer, 
 		FString Main;
 		if (GM->CurrentTurn.bAI)
 		{
+			const FString AiLabel = GM->SlotDisplayName(GM->CurrentTurn);
 			if (GM->bAIActionPending)
 			{
-				Main = TEXT("蓝方 AI 行动中...");
+				Main = AiLabel + TEXT(" 行动中...");
 			}
 			else
 			{
 				int32 Dots = 1 + static_cast<int32>(GM->ScreenTime * 2.5f) % 3;
-				Main = FString(TEXT("蓝方 AI 思考中")) + FString::ChrN(Dots, TEXT('.'));
+				Main = AiLabel + TEXT(" 思考中") + FString::ChrN(Dots, TEXT('.'));
 			}
 		}
 		else
@@ -1215,6 +1240,19 @@ void SMutinyViewport::DrawBattleHUD(FSlateWindowElementList& Out, int32& Layer, 
 		else if (GM->Mode == EGameModeType::Coop)
 		{
 			Sub = FString::Printf(TEXT("双人合作 · 第 %d 回合 · 玩家1/玩家2轮流操作红方"), Sim.TurnNumber);
+		}
+		else if (GM->IsRlSpectate())
+		{
+			Sub = FString::Printf(TEXT("观战 · RL 红 %d : %d RL 蓝 · 第 %d 回合%s%s"),
+				GM->RlSeriesRed, GM->RlSeriesBlue, Sim.TurnNumber,
+				GM->RlTemperature > 0.f ? *FString::Printf(TEXT(" · 温度 %.1f"), GM->RlTemperature) : TEXT(""),
+				GM->RlSpeedIndex > 0 ? *FString::Printf(TEXT(" · 速度 %s [G]"), GM->RlSpeedIndex == 1 ? TEXT("快") : TEXT("极速")) : TEXT(""));
+		}
+		else if (GM->IsRlSolo())
+		{
+			Sub = FString::Printf(TEXT("单人打 RL 强化学习 AI（AI 执%s / 你执%s）· 第 %d 回合"),
+				GM->RlAiTeam == ETeam::Blue ? TEXT("蓝") : TEXT("红"),
+				GM->RlHumanTeam() == ETeam::Blue ? TEXT("蓝") : TEXT("红"), Sim.TurnNumber);
 		}
 		else
 		{
@@ -1377,7 +1415,10 @@ void SMutinyViewport::DrawPlacementHUD(FSlateWindowElementList& Out, int32& Laye
 	FString Counts = FString::Printf(TEXT("红方 %d/%d  ·  蓝方 %d/%d  ·  每队 1 队长 + %d 船员"), Sim.NumPlaced(ETeam::Red), Sim.TeamSize, Sim.NumPlaced(ETeam::Blue), Sim.TeamSize, Sim.CrewCount());
 	DrawTextCentered(Out, Layer, Geo, Counts, FVector2D(X + W * 0.5f, Y + 52.f), 13.5f, CMuted, false);
 	FString Order;
-	if (GM->Mode == EGameModeType::Solo) Order = TEXT("摆阵顺序：玩家 → AI；行动顺序：玩家先手");
+	if (GM->IsRlSpectate()) Order = TEXT("观战：RL 红方先摆阵先行动，RL 蓝方后手（与训练口径一致）");
+	else if (GM->IsRlSolo() && GM->RlAiTeam == ETeam::Red) Order = TEXT("摆阵顺序：RL AI → 玩家；行动顺序：RL AI 先手（与训练一致）");
+	else if (GM->IsRlSolo()) Order = TEXT("摆阵顺序：玩家 → RL AI；行动顺序：玩家先手（RL 执蓝后手）");
+	else if (GM->Mode == EGameModeType::Solo) Order = TEXT("摆阵顺序：玩家 → AI；行动顺序：玩家先手");
 	else if (GM->Mode == EGameModeType::Coop) Order = TEXT("摆阵顺序：AI → P1 → AI → P2；行动顺序：AI 先手");
 	else Order = TEXT("随机决定先摆阵方；后摆阵方在战斗中先行动");
 	DrawTextCentered(Out, Layer, Geo, Order, FVector2D(X + W * 0.5f, Y + 70.f), 12.5f, CGoldDim, false);
@@ -1561,6 +1602,24 @@ void SMutinyViewport::DrawSetup(FSlateWindowElementList& Out, int32& Layer, cons
 	{
 		DrawTextCentered(Out, Layer, Geo, TEXT("热座模式跨图对战，人数上限取最小地图容量 3"), FVector2D(CX, RowY - 26.f), 13.5f, CMuted, false);
 	}
+	else if (GM->Mode == EGameModeType::Solo)
+	{
+		FString Note = TEXT("规则 AI 执蓝方，你执红方；按 [R] 可切换 RL 策略（执蓝 / 执红）与观战模式");
+		if (GM->bRlSpectate) Note = TEXT("观战模式：RL 红方（先手）vs RL 蓝方，双方自动出招，你只管看；按 [R] 再切换");
+		else if (GM->bUseRlAI)
+		{
+			const FString AiTeamText = GM->RlAiTeam == ETeam::Blue ? TEXT("蓝方") : TEXT("红方");
+			const FString HumanTeamText = GM->RlAiTeam == ETeam::Blue ? TEXT("红方") : TEXT("蓝方");
+			Note = FString::Printf(TEXT("RL 强化学习策略执%s，你执%s；按 [R] 再切换"), *AiTeamText, *HumanTeamText);
+		}
+		if (GM->bUseRlAI)
+		{
+			Note += GM->RlTemperature > 0.f
+				? FString::Printf(TEXT(" · 采样温度 %.1f [T]"), GM->RlTemperature)
+				: FString(TEXT(" · 采样温度 标准 [T]"));
+		}
+		DrawTextCentered(Out, Layer, Geo, Note, FVector2D(CX, RowY + 66.f), 13.5f, GM->bUseRlAI ? CGold : CMuted, false);
+	}
 
 	// Rules summary footer.
 	FString Hint = TEXT("1/2/3 选图  ·  - / = 调人数  ·  Enter 开始对局  ·  Esc 返回  ·  对局中武器快捷键 1~0 / Q W E R");
@@ -1603,6 +1662,7 @@ void SMutinyViewport::DrawHowTo(FSlateWindowElementList& Out, int32& Layer, cons
 	Y2 += 34.f;
 	TArray<FString> R;
 	R.Add(TEXT("• 单人打 AI：玩家先摆阵先行动，对战规则 AI（AI 每回合可先沿抛物线抛飞走位再开火）"));
+	R.Add(TEXT("• 单人打 RL AI：设置页按 R 循环切换「规则 AI / RL 执蓝 / RL 执红 / 观战（RL 红 vs RL 蓝）」，按 T 切采样温度（标准 / 0.5 / 1.0）"));
 	R.Add(TEXT("• 双人合作打 AI：玩家1/玩家2轮流操作红方，AI 先摆阵先行动"));
 	R.Add(TEXT("• 红蓝热座对战：三局两胜，每局随机不重复地图，后摆阵方先行动"));
 	R.Add(TEXT("• 地形可破坏：爆炸会炸出坑洞，失去支撑的海盗会掉落"));

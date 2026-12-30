@@ -34,3 +34,9 @@ Thumbs.db
 __pycache__/
 *.pyc
 .venv/
+
+# RL training artifacts
+Tools/rl/runs/
+Tools/rl/sim_shim/build/
+*.pt
+*.onnx

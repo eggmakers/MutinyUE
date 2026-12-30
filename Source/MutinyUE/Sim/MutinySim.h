@@ -157,6 +157,7 @@ struct FPirate
 	int32 LastDamagerId = -1;
 	ETeam LastDamagerTeam = ETeam::Red;
 	float LastDamageTime = -1e9f;
+	EWeapon LastDamagerWeapon = EWeapon::Cherry;
 
 	FPirate() { FMemory::Memzero(Ammo, sizeof(Ammo)); }
 };
@@ -313,6 +314,9 @@ struct FShotRecord
 	bool bHitEnemy = false;
 	bool bHitFriendly = false;
 	int32 Kills = 0;
+	// 这一发打中了几个**不同**的敌人（AOE 多杀判定；海盗 id < 32，用位掩码去重）。
+	uint32 EnemyVictimMask = 0;
+	int32 EnemyVictims = 0;
 };
 
 // Per-pirate lifetime-of-a-round stat block. Recorded passively; preview copies discard it.
@@ -351,11 +355,20 @@ struct FPirateStats
 	float ThrowSelfDistance = 0.f;
 	int32 ChestsOpened = 0;
 	int32 TerrainDestroyed = 0;
+	// AOE / 掩体（reward v6）：一发打中第 2 个及以后的敌人计 AoeExtra；一发打中 ≥2 人计 AoeShots；
+	// 自己摆的木箱挡下敌方一发计 CrateBlocks。
+	int32 AoeExtra = 0;
+	int32 AoeShots = 0;
+	int32 CrateBlocks = 0;
+	int32 CrateShielded = 0;
+	float RoofDug = 0.f; // 把敌人头顶掩体炸薄的总厚度（单位：100px，reward v6.2）
 
 	// Status
 	bool bDrowned = false;
 	int32 DeathTurn = 0;
 	int32 DeathOrder = 0;
+	// Drown kills credited to this attacker, bucketed by the weapon that last damaged the victim.
+	int32 DrownKillsByWeapon[NumWeapons];
 
 	// Attacker pirate id -> enemy damage this victim took from them (for assists).
 	TMap<int32, float> EnemyCredit;
@@ -365,6 +378,7 @@ struct FPirateStats
 		FMemory::Memzero(WeaponUses, sizeof(WeaponUses));
 		FMemory::Memzero(WeaponHits, sizeof(WeaponHits));
 		FMemory::Memzero(WeaponDamage, sizeof(WeaponDamage));
+		FMemory::Memzero(DrownKillsByWeapon, sizeof(DrownKillsByWeapon));
 	}
 
 	float Accuracy() const { return Shots > 0 ? static_cast<float>(ShotHits) / static_cast<float>(Shots) : 0.f; }
@@ -498,10 +512,19 @@ public:
 	bool IsCannonAiming() const { return bCannonAiming; }
 	FVector2D GetCameraFocusPoint() const;
 	int32 CountActiveProjectiles() const;
+	// 掩体判定（P4）：From 到 To 的连线中间是否隔着一个还没被炸毁的木箱（爆炸伤害减半）。
+	bool IsShieldedByCrate(const FVector2D& From, const FVector2D& To) const;
+	// 头顶掩体厚度（px）：Pos 正上方第一块实心地形离它多远；没有（露天）返回 600。
+	// 用来算「把对方的掩体炸薄了多少」（reward v6.2 的挖掩体奖励）。
+	float RoofGap(const FVector2D& Pos) const;
+	// 挡下这一发的木箱属于谁（海盗 id；没有木箱挡着返回 -1）。
+	int32 FindShieldingCrateOwner(const FVector2D& From, const FVector2D& To) const;
 	FPirateStats* FindStats(int32 PirateId);
 	const FPirateStats* FindStats(int32 PirateId) const;
 	FPirateStats& StatsFor(int32 PirateId);
 	int32 NewShot(int32 PirateId, EWeapon Weapon);
+	FShotRecord* FindShot(int32 ShotId);
+	const FShotRecord* FindShot(int32 ShotId) const;
 	void MarkShotHit(int32 ShotId, bool bEnemy);
 
 	// --- Placement ---
